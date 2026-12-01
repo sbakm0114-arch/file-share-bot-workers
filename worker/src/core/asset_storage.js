@@ -23,8 +23,9 @@ function shapeAsset(data) {
     };
 }
 
+/** 保存素材；返回 null 表示成功，返回 error 表示账本写入失败（调用方必须处理，不许静默） */
 export async function saveAsset(supabase, asset) {
-    await saveToSupabase(supabase, asset);
+    return await saveToSupabase(supabase, asset);
 }
 
 /** 删除一个素材及其附件/标签记录（导入失败回滚用，避免失败留痕把重试误判为重复） */
@@ -46,24 +47,26 @@ export async function getAsset(supabase, id) {
 }
 
 export async function findByIdentity(supabase, identity) {
+    // 不能用 maybeSingle：库里一旦有同 identity 的重复行（双路并发导入撞出来），
+    // maybeSingle 会因多行报错、查重直接失效，重复导入会滚雪球。
+    // 改为取第一行：有重复行时先认出已有素材，后续可另行清理重复行。
     const { data, error } = await supabase
         .from('assets')
         .select('*, attachments(*)')
         .eq('identity', identity)
-        .limit(1)
-        .maybeSingle();
-    if (data && !error) return shapeAsset(data);
+        .limit(1);
+    if (!error && Array.isArray(data) && data.length > 0) return shapeAsset(data[0]);
     return null;
 }
 
 export async function findByHash(supabase, hash) {
+    // 同 findByIdentity：多行同 hash 时取第一行，不许让查重因重复行报错失效。
     const { data, error } = await supabase
         .from('attachments')
         .select('*, assets(*)')
         .eq('hash', hash)
-        .limit(1)
-        .maybeSingle();
-    if (data && !error) return data.assets;
+        .limit(1);
+    if (!error && Array.isArray(data) && data.length > 0) return data[0].assets;
     return null;
 }
 
@@ -73,10 +76,20 @@ export async function findBySource(supabase, filename) {
         .from('attachments')
         .select('asset_id')
         .eq('filename', filename)
-        .limit(1)
-        .maybeSingle();
-    if (!data || error) return null;
-    return getAsset(supabase, data.asset_id);
+        .limit(1);
+    if (error || !Array.isArray(data) || data.length === 0) return null;
+    return getAsset(supabase, data[0].asset_id);
+}
+
+/**
+ * 清洗要进库的文本：剥掉 NUL 与大部分 C0 控制字符。
+ * 角色卡正文里可能混有 \u0000 等字节，PostgreSQL 的 text 列拒收
+ * （报错 22P05 unsupported Unicode escape sequence），整行会写不进去——
+ * 线上曾有角色卡因此整行写不进库、被反复当新卡导入。保留 \n \r \t。
+ */
+function cleanText(v) {
+    if (typeof v !== 'string') return v;
+    return v.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
 }
 
 async function saveToSupabase(supabase, asset) {
@@ -84,21 +97,21 @@ async function saveToSupabase(supabase, asset) {
         .from('assets')
         .upsert({
             id: asset.id,
-            identity: asset.identity,
-            name: asset.name,
-            description: asset.description,
-            creator: asset.creator,
-            cover: asset.cover,
+            identity: cleanText(asset.identity),
+            name: cleanText(asset.name),
+            description: cleanText(asset.description),
+            creator: cleanText(asset.creator),
+            cover: cleanText(asset.cover),
             thread_id: asset.forum?.threadId,
         });
 
     if (assetError) {
         console.error('[Supabase] assets 保存失败:', assetError);
-        return;
+        return assetError;
     }
 
     // 先查该 asset 已有的附件 hash，只插入新增的，避免重复行
-    // （重复行会让 findByHash 的查询多行报错，导致查重失效）
+    // （findByHash 已改为容忍多行，但源头少产生重复行仍然更好）
     let existingHashes = new Set();
     try {
         const { data: existRows } = await supabase
@@ -117,8 +130,8 @@ async function saveToSupabase(supabase, asset) {
 
         const row = {
             asset_id: asset.id,
-            filename: file.filename,
-            url: file.url,
+            filename: cleanText(file.filename),
+            url: cleanText(file.url),
             hash: file.hash,
         };
         if (file.backup_url) row.backup_url = file.backup_url;
