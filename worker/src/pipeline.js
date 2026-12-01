@@ -103,7 +103,12 @@ export async function processImportedFile(ctx, file) {
         // ---- 全新素材：发帖 + 保存 ----
         try {
             asset.status = 'pending';
-            await saveAsset(ctx.supabase, asset);
+            const saveErr = await saveAsset(ctx.supabase, asset);
+            if (saveErr) {
+                // 账本写不进去就绝不发帖：否则查重永远查不到这条记录，
+                // 轮询会把同一张卡当新卡反复导入
+                throw new Error('素材保存失败: ' + (saveErr.message || JSON.stringify(saveErr)));
+            }
 
             const thread = await publishAsset(ctx, asset);
             asset.forum = { threadId: thread.id };
